@@ -1,0 +1,757 @@
+import React, { useState, useEffect, useMemo } from "react";
+import {
+  Card,
+  CardContent,
+  CardHeader,
+  CardTitle,
+  CardDescription,
+} from "../../components/ui/Card";
+import Button from "../../components/ui/Button";
+import {
+  Clock,
+  CheckCircle,
+  Download,
+  Calendar,
+  BarChart3,
+  AlertCircle,
+  List,
+  Plus,
+} from "lucide-react";
+import WeekSelector from "../../components/WeekSelector";
+import WeeklyTimesheetGrid from "../../components/WeeklyTimesheetGrid";
+import { useAuth } from "../../context/AuthContext";
+import toast from "react-hot-toast";
+
+const WEEK_STATE_META = {
+  draft: {
+    label: "Draft",
+    badge: "bg-gray-100 text-gray-700 border border-gray-200",
+    description:
+      "Student can still add, edit, and submit each day individually.",
+  },
+  company_review: {
+    label: "Company Review",
+    badge: "bg-amber-100 text-amber-700 border border-amber-200",
+    description: "Waiting for the company supervisor to review this week.",
+  },
+  company_returned: {
+    label: "Needs Revision",
+    badge: "bg-red-100 text-red-700 border border-red-200",
+    description:
+      "Company requested adjustments. Update the declined days and resubmit.",
+  },
+  approved: {
+    label: "Approved",
+    badge: "bg-emerald-100 text-emerald-700 border border-emerald-200",
+    description: "Company approved this week. The week is finalized.",
+  },
+};
+
+const WEEK_STEP_SEQUENCE = [
+  { key: "draft", label: "Student Draft" },
+  { key: "company_review", label: "Company Review" },
+  { key: "approved", label: "Approved" },
+];
+
+const deriveWeekState = (entries = [], totalDays = 7) => {
+  if (!entries.length) return "draft";
+
+  const statuses = entries.map((entry) => entry.status);
+  const hasPending = statuses.includes("pending");
+  const hasCompanyReview = statuses.some((status) =>
+    ["submitted_to_company", "edited_by_company"].includes(status),
+  );
+  const hasDeclined = statuses.includes("company_declined");
+  const allApproved = statuses.every((status) => status === "company_approved");
+  const isFullWeek = entries.length >= totalDays;
+
+  // Finalize only when all expected days for the week are approved.
+  if (isFullWeek && allApproved) {
+    return "approved";
+  }
+
+  if (hasDeclined) {
+    return "company_returned";
+  }
+
+  if (hasCompanyReview && !hasPending) {
+    return "company_review";
+  }
+
+  return "draft";
+};
+
+const buildWeekSummary = (entries = [], totalDays = 7) => {
+  const counts = entries.reduce((acc, entry) => {
+    acc[entry.status] = (acc[entry.status] || 0) + 1;
+    return acc;
+  }, {});
+
+  const state = deriveWeekState(entries, totalDays);
+  const meta = WEEK_STATE_META[state] || WEEK_STATE_META.draft;
+  const hasIncompleteFields = entries.some((entry) => !entry.timeOut);
+  const hasSubmittableEntries = entries.some((entry) =>
+    ["pending", "company_declined"].includes(entry.status),
+  );
+  const canAddMoreRows = entries.length < totalDays;
+  const studentCanEdit = state !== "approved";
+
+  const statusNotes = [];
+  if (!entries.length) {
+    statusNotes.push("Add at least one daily entry to start your week.");
+  }
+  if (canAddMoreRows && studentCanEdit) {
+    statusNotes.push(
+      `You can still add ${totalDays - entries.length} more day${totalDays - entries.length === 1 ? "" : "s"} this week.`,
+    );
+  }
+  if (hasIncompleteFields) {
+    statusNotes.push(
+      "Each day is submitted individually. Add time out and daily tasks before submitting that day.",
+    );
+  }
+  if (hasSubmittableEntries && studentCanEdit) {
+    statusNotes.push(
+      "Draft/declined entries are ready for per-day submission from the table below.",
+    );
+  }
+  if (state === "company_returned") {
+    statusNotes.push(
+      "Company requested changes. Update declined entries and resubmit.",
+    );
+  }
+  if (state === "company_review") {
+    statusNotes.push(
+      "Some submitted days are waiting for company review. Other rows can still be added/submitted.",
+    );
+  }
+  if (state === "approved") {
+    statusNotes.push("Company approved — this week is finalized.");
+  }
+
+  return {
+    state,
+    statusLabel: meta.label,
+    badgeClass: meta.badge,
+    description: meta.description,
+    counts,
+    studentCanEdit,
+    companyCanEdit: state === "company_review",
+    statusNotes,
+  };
+};
+
+function StudentTimesheet() {
+  const { api, user } = useAuth();
+  const studentId = user?._id || user?.id;
+  const [entries, setEntries] = useState([]);
+  const [stats, setStats] = useState({
+    totalRendered: 0,
+    totalRequired: 500,
+    remainingHours: 500,
+    progressPercentage: 0,
+  });
+  const [loading, setLoading] = useState(false);
+  const [currentWeekIndex, setCurrentWeekIndex] = useState(0);
+  const [showAllWeeks, setShowAllWeeks] = useState(false);
+  const [showStats, setShowStats] = useState(false);
+
+  // Fetch Real Data
+  const fetchData = async () => {
+    if (!studentId) {
+      console.log("User not loaded yet, skipping fetch");
+      return;
+    }
+
+    try {
+      setLoading(true);
+      const [entriesRes, statsRes] = await Promise.all([
+        api.get(`/student/timesheets/student/${studentId}`),
+        api.get(`/student/ojt-progress/${studentId}`),
+      ]);
+      setEntries(entriesRes.data);
+      setStats((prev) => ({ ...prev, ...statsRes.data }));
+    } catch (err) {
+      toast.error("Failed to load timesheet data");
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (studentId) {
+      fetchData();
+    }
+  }, [studentId]);
+
+  // Generate all weeks from oldest entry to current week
+  const allWeeks = useMemo(() => {
+    const weeks = [];
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    // Calculate current week
+    const dayOfWeek = today.getDay();
+    const mondayOffset = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+    const currentWeekStart = new Date(today);
+    currentWeekStart.setDate(today.getDate() + mondayOffset);
+    currentWeekStart.setHours(0, 0, 0, 0);
+
+    // Find oldest entry date
+    let oldestDate = currentWeekStart;
+    if (entries.length > 0) {
+      const dates = entries.map((e) => new Date(e.date));
+      oldestDate = new Date(Math.min(...dates, currentWeekStart));
+      const oldestDayOfWeek = oldestDate.getDay();
+      const oldestMondayOffset =
+        oldestDayOfWeek === 0 ? -6 : 1 - oldestDayOfWeek;
+      oldestDate.setDate(oldestDate.getDate() + oldestMondayOffset);
+      oldestDate.setHours(0, 0, 0, 0);
+    }
+
+    // Generate weeks from oldest to current
+    let weekStart = new Date(oldestDate);
+    let weekNumber = 1;
+
+    while (weekStart <= currentWeekStart) {
+      const weekEnd = new Date(weekStart);
+      weekEnd.setDate(weekStart.getDate() + 6);
+      weekEnd.setHours(23, 59, 59, 999);
+
+      // Get entries for this week
+      const weekEntries = entries.filter((entry) => {
+        const entryDate = new Date(entry.date);
+        return entryDate >= weekStart && entryDate <= weekEnd;
+      });
+
+      const totalHours = weekEntries.reduce(
+        (sum, e) => sum + (e.totalHours || 0),
+        0,
+      );
+      const summary = buildWeekSummary(weekEntries, 7);
+
+      weeks.push({
+        number: weekNumber,
+        start: new Date(weekStart),
+        end: new Date(weekEnd),
+        entries: weekEntries,
+        totalHours,
+        allApproved: summary.state === "approved",
+        summary,
+        weekStatus: summary.statusLabel,
+      });
+
+      weekStart.setDate(weekStart.getDate() + 7);
+      weekNumber++;
+    }
+
+    return weeks.reverse(); // Most recent first
+  }, [entries]);
+
+  const currentWeek = allWeeks[currentWeekIndex] || null;
+  const currentWeekSummary = useMemo(
+    () => currentWeek?.summary ?? buildWeekSummary(),
+    [currentWeek],
+  );
+  const permissions = useMemo(
+    () => ({
+      studentCanEdit: currentWeekSummary.studentCanEdit,
+      companyCanEdit: currentWeekSummary.companyCanEdit,
+    }),
+    [currentWeekSummary],
+  );
+  const submissionMessage = useMemo(() => {
+    if (currentWeekSummary.state === "approved") {
+      return "Company approved — this week is finalized.";
+    }
+
+    if (currentWeekSummary.state === "company_returned") {
+      return "Company requested changes. Update the flagged days.";
+    }
+
+    if (permissions.studentCanEdit) {
+      return "Use each row to submit entries individually to company.";
+    }
+    return "Awaiting company review.";
+  }, [currentWeekSummary.state, permissions.studentCanEdit]);
+  const activeStepIndex = useMemo(
+    () =>
+      WEEK_STEP_SEQUENCE.findIndex(
+        ({ key }) => key === currentWeekSummary.state,
+      ),
+    [currentWeekSummary.state],
+  );
+
+  const requiredHours = Number(stats.totalRequired || 500);
+  const loggedHours = Number(stats.totalRendered || 0);
+  const remainingHours = Number(
+    stats.remainingHours ?? Math.max(0, requiredHours - loggedHours),
+  );
+  const progressPercent =
+    stats.progressPercentage !== undefined
+      ? Number(stats.progressPercentage)
+      : requiredHours
+        ? Number(((loggedHours / requiredHours) * 100).toFixed(1))
+        : 0;
+
+  // Handle entry updates
+  const handleEntryUpdate = (entryId, updatedEntry) => {
+    if (entryId) {
+      // Update existing entry
+      setEntries((prev) =>
+        prev.map((e) => (e._id === entryId ? updatedEntry : e)),
+      );
+    } else {
+      // Add new entry
+      setEntries((prev) => [updatedEntry, ...prev]);
+    }
+  };
+
+  // Export to CSV
+  const handleExportCSV = () => {
+    if (!currentWeek) return;
+
+    const csvHeaders = [
+      "Date",
+      "Day",
+      "Time In",
+      "Time Out",
+      "Break (min)",
+      "Total Hours",
+      "Status",
+    ];
+    const csvRows = currentWeek.entries
+      .sort((a, b) => new Date(a.date) - new Date(b.date))
+      .map((entry) => {
+        const date = new Date(entry.date);
+        return [
+          date.toLocaleDateString(),
+          date.toLocaleDateString("en-US", { weekday: "long" }),
+          entry.timeIn,
+          entry.timeOut,
+          entry.breakMinutes,
+          entry.totalHours || 0,
+          entry.status,
+        ];
+      });
+
+    const csvContent = [
+      csvHeaders.join(","),
+      ...csvRows.map((row) => row.join(",")),
+    ].join("\n");
+
+    const blob = new Blob([csvContent], { type: "text/csv" });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `timesheet_week${currentWeek.number}_${new Date().toISOString().split("T")[0]}.csv`;
+    a.click();
+    window.URL.revokeObjectURL(url);
+    toast.success(`Week ${currentWeek.number} exported successfully!`);
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen">
+        <div className="text-center">
+          <Clock
+            className="mx-auto text-purple-600 animate-spin mb-4"
+            size={48}
+          />
+          <p className="text-gray-600">Loading Timesheet...</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6 p-4 md:p-8 bg-linear-to-br from-gray-50 to-blue-50 min-h-screen">
+      {/* Header */}
+      <div className="flex flex-col md:flex-row md:justify-between md:items-end gap-4">
+        <div>
+          <h1 className="text-4xl font-bold bg-linear-to-r from-purple-600 to-blue-600 bg-clip-text text-transparent">
+            OJT Timesheet
+          </h1>
+          <p className="text-gray-600 mt-2">
+            Track your daily training hours and manage submissions
+          </p>
+        </div>
+        <div className="flex gap-2 flex-wrap">
+          <Button
+            onClick={() => setShowStats(!showStats)}
+            variant="outline"
+            className="border-purple-300 text-purple-700 hover:bg-purple-50"
+          >
+            <BarChart3 size={18} className="mr-2" />
+            {showStats ? "Hide" : "Show"} Stats
+          </Button>
+          <Button
+            onClick={() => setShowAllWeeks(!showAllWeeks)}
+            variant="outline"
+            className="border-blue-300 text-blue-700 hover:bg-blue-50"
+          >
+            <List size={18} className="mr-2" />
+            {showAllWeeks ? "Hide" : "All"} Weeks
+          </Button>
+          <Button
+            onClick={handleExportCSV}
+            disabled={!currentWeek}
+            variant="outline"
+            className="border-green-300 text-green-700 hover:bg-green-50"
+          >
+            <Download size={18} className="mr-2" />
+            Export
+          </Button>
+        </div>
+      </div>
+
+      {/* Quick Stats */}
+      {showStats && (
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+          <Card className="bg-linear-to-br from-purple-500 to-purple-600 text-white shadow-lg border-none">
+            <CardContent className="p-6">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-purple-100 text-sm font-medium">
+                    Required Hours
+                  </p>
+                  <p className="text-3xl font-bold mt-1">
+                    {requiredHours.toFixed(1)}h
+                  </p>
+                </div>
+                <Clock className="text-purple-200" size={40} />
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className="bg-linear-to-br from-green-500 to-green-600 text-white shadow-lg border-none">
+            <CardContent className="p-6">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-green-100 text-sm font-medium">
+                    Logged Hours
+                  </p>
+                  <p className="text-3xl font-bold mt-1">
+                    {loggedHours.toFixed(1)}h
+                  </p>
+                </div>
+                <CheckCircle className="text-green-200" size={40} />
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className="bg-linear-to-br from-amber-500 to-amber-600 text-white shadow-lg border-none">
+            <CardContent className="p-6">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-amber-100 text-sm font-medium">
+                    Remaining Hours
+                  </p>
+                  <p className="text-3xl font-bold mt-1">
+                    {remainingHours.toFixed(1)}h
+                  </p>
+                </div>
+                <AlertCircle className="text-amber-200" size={40} />
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className="bg-linear-to-br from-blue-500 to-blue-600 text-white shadow-lg border-none">
+            <CardContent className="p-6">
+              <div className="flex items-center justify-between">
+                <div>
+                  <p className="text-blue-100 text-sm font-medium">Progress</p>
+                  <p className="text-3xl font-bold mt-1">
+                    {progressPercent.toFixed(1)}%
+                  </p>
+                  <p className="text-xs text-blue-100 mt-1">
+                    Based on all logged daily hours
+                  </p>
+                </div>
+                <BarChart3 className="text-blue-200" size={40} />
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {/* All Weeks Overview */}
+      {showAllWeeks && allWeeks.length > 0 && (
+        <Card className="bg-white shadow-lg border-none">
+          <CardHeader className="border-b border-gray-100">
+            <CardTitle className="text-lg flex items-center gap-2">
+              <Calendar className="text-purple-600" size={20} />
+              All Weeks Overview
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="p-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+              {allWeeks.map((week, index) => {
+                const today = new Date();
+                today.setHours(0, 0, 0, 0);
+                const isCurrentWeek = today >= week.start && today <= week.end;
+
+                return (
+                  <div
+                    key={week.number}
+                    onClick={() => setCurrentWeekIndex(index)}
+                    className={`relative p-4 rounded-xl cursor-pointer transition-all duration-200 ${
+                      index === currentWeekIndex
+                        ? "bg-linear-to-br from-purple-100 to-blue-100 border-2 border-purple-500 shadow-lg scale-105"
+                        : isCurrentWeek
+                          ? "bg-linear-to-br from-blue-50 to-purple-50 border-2 border-blue-400 shadow-md"
+                          : "bg-white border-2 border-gray-200 hover:border-purple-300 hover:shadow-md"
+                    }`}
+                  >
+                    {isCurrentWeek && (
+                      <div className="absolute -top-2 -right-2 px-2 py-1 bg-blue-500 text-white text-xs font-bold rounded-full shadow-lg animate-pulse">
+                        NOW
+                      </div>
+                    )}
+                    {week.allApproved && (
+                      <CheckCircle
+                        className="absolute -top-2 -left-2 text-green-500 bg-white rounded-full"
+                        size={24}
+                      />
+                    )}
+
+                    <h3 className="text-lg font-bold text-gray-800 mb-2">
+                      Week {week.number}
+                    </h3>
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 text-[10px] font-semibold rounded-full mb-2 ${week.summary?.badgeClass || "bg-gray-100 text-gray-600"}`}
+                    >
+                      {week.weekStatus}
+                    </span>
+                    <p className="text-xs text-gray-600 mb-3">
+                      {week.start.toLocaleDateString("en-US", {
+                        month: "short",
+                        day: "numeric",
+                      })}{" "}
+                      -
+                      {week.end.toLocaleDateString("en-US", {
+                        month: "short",
+                        day: "numeric",
+                        year: "numeric",
+                      })}
+                    </p>
+
+                    <div className="space-y-2">
+                      <div className="flex justify-between text-sm">
+                        <span className="text-gray-600">Days:</span>
+                        <span className="font-semibold text-purple-600">
+                          {week.entries.length}/7
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-sm">
+                        <span className="text-gray-600">Hours:</span>
+                        <span className="font-semibold text-purple-600">
+                          {week.totalHours.toFixed(1)}h
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 w-full bg-gray-200 rounded-full h-2">
+                      <div
+                        className={`h-2 rounded-full transition-all ${
+                          week.entries.length === 7
+                            ? "bg-green-500"
+                            : isCurrentWeek
+                              ? "bg-blue-500"
+                              : "bg-purple-500"
+                        }`}
+                        style={{ width: `${(week.entries.length / 7) * 100}%` }}
+                      ></div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Week Selector */}
+      {allWeeks.length > 0 && (
+        <WeekSelector
+          weeks={allWeeks}
+          currentWeekIndex={currentWeekIndex}
+          onChange={setCurrentWeekIndex}
+        />
+      )}
+
+      {/* Week Status Overview */}
+      {currentWeek && (
+        <Card className="bg-white shadow-lg border border-gray-100">
+          <CardContent className="p-5 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span
+                  className={`px-3 py-1 rounded-full text-xs font-semibold ${currentWeekSummary.badgeClass}`}
+                >
+                  {currentWeekSummary.statusLabel}
+                </span>
+                <p className="text-sm text-gray-600">
+                  {currentWeekSummary.description}
+                </p>
+              </div>
+              <div className="text-sm text-gray-500">
+                {currentWeek.entries.length}/7 days logged •{" "}
+                {currentWeek.totalHours.toFixed(1)}h
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+              <div className="p-3 rounded-lg bg-purple-50 text-purple-700 font-semibold">
+                Pending: {currentWeekSummary.counts.pending || 0}
+              </div>
+              <div className="p-3 rounded-lg bg-blue-50 text-blue-700 font-semibold">
+                Company Approved:{" "}
+                {currentWeekSummary.counts.company_approved || 0}
+              </div>
+              <div className="p-3 rounded-lg bg-amber-50 text-amber-700 font-semibold">
+                Needs Revision:{" "}
+                {currentWeekSummary.counts.company_declined || 0}
+              </div>
+              <div className="p-3 rounded-lg bg-emerald-50 text-emerald-700 font-semibold">
+                Submitted to Company:{" "}
+                {currentWeekSummary.counts.submitted_to_company || 0}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              {WEEK_STEP_SEQUENCE.map((step, index) => {
+                const isActive =
+                  activeStepIndex === -1
+                    ? index === 0
+                    : index <= activeStepIndex;
+                return (
+                  <div key={step.key} className="flex items-center">
+                    <div
+                      className={`flex items-center gap-2 text-xs font-semibold px-3 py-1 rounded-full border ${
+                        isActive
+                          ? "bg-purple-600 text-white border-purple-600"
+                          : "bg-gray-100 text-gray-400 border-gray-200"
+                      }`}
+                    >
+                      {isActive ? (
+                        <CheckCircle size={14} />
+                      ) : (
+                        <Clock size={14} />
+                      )}
+                      {step.label}
+                    </div>
+                    {index < WEEK_STEP_SEQUENCE.length - 1 && (
+                      <div className="w-6 h-0.5 bg-gray-200 mx-2" />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {currentWeekSummary.statusNotes.length > 0 && (
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-4">
+                <p className="text-sm font-semibold text-amber-800 mb-2 flex items-center gap-2">
+                  <AlertCircle size={16} />
+                  Attention
+                </p>
+                <ul className="text-xs text-amber-700 list-disc pl-5 space-y-1">
+                  {currentWeekSummary.statusNotes.map((note) => (
+                    <li key={note}>{note}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Weekly Timesheet Grid */}
+      {currentWeek ? (
+        <Card className="bg-white shadow-xl border-none overflow-hidden">
+          <CardHeader className="bg-linear-to-r from-purple-50 to-blue-50 border-b-2 border-purple-200">
+            <div className="flex items-center justify-between">
+              <div>
+                <CardTitle className="text-xl">Daily Timesheet</CardTitle>
+                <CardDescription className="mt-1">
+                  Click on any day to add or edit entries •{" "}
+                  {currentWeek.entries.length}/7 days logged
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="text-right">
+                  <p className="text-sm text-gray-600">Week Total</p>
+                  <p className="text-2xl font-bold text-purple-600">
+                    {currentWeek.totalHours.toFixed(1)}h
+                  </p>
+                </div>
+              </div>
+            </div>
+          </CardHeader>
+
+          <CardContent className="p-6">
+            <WeeklyTimesheetGrid
+              week={currentWeek}
+              entries={currentWeek.entries}
+              onUpdate={handleEntryUpdate}
+              permissions={permissions}
+            />
+          </CardContent>
+
+          {/* Submission Actions */}
+          <div className="p-6 bg-gray-50 border-t flex flex-col md:flex-row justify-between items-center gap-4">
+            <p className="text-sm text-gray-600 flex items-center gap-2">
+              {permissions.studentCanEdit ? (
+                <Clock className="text-green-600" size={16} />
+              ) : currentWeekSummary.state === "approved" ? (
+                <CheckCircle className="text-emerald-600" size={16} />
+              ) : currentWeekSummary.state === "company_returned" ? (
+                <AlertCircle className="text-red-500" size={16} />
+              ) : (
+                <Clock className="text-blue-600" size={16} />
+              )}
+              {submissionMessage}
+            </p>
+
+            <div className="flex gap-2 flex-wrap justify-end">
+              {currentWeekSummary.state === "company_review" && (
+                <Button disabled className="bg-amber-100 text-amber-700">
+                  <Clock size={16} className="mr-2" /> Waiting for Company
+                </Button>
+              )}
+
+              {currentWeekSummary.state === "approved" && (
+                <Button disabled className="bg-emerald-100 text-emerald-700">
+                  <CheckCircle size={16} className="mr-2" /> Approved
+                </Button>
+              )}
+            </div>
+          </div>
+        </Card>
+      ) : (
+        <Card className="bg-white shadow-lg border-none p-12 text-center">
+          <Calendar className="mx-auto text-gray-400 mb-4" size={64} />
+          <h3 className="text-2xl font-bold text-gray-700 mb-2">
+            No Timesheet Data Yet
+          </h3>
+          <p className="text-gray-500 mb-6">
+            Start logging your daily work hours to track your OJT progress
+          </p>
+          <Button
+            onClick={() => {
+              // Trigger fetch to ensure we have current week
+              fetchData();
+            }}
+            className="bg-purple-600 hover:bg-purple-700 text-white"
+          >
+            <Plus size={18} className="mr-2" />
+            Start Logging Hours
+          </Button>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+export default StudentTimesheet;
